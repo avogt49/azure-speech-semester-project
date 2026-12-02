@@ -26,7 +26,7 @@ import threading
 import subprocess
 import inspect
 import time
-from opentelemetry import metrics
+from opentelemetry import metrics, trace
 
 
 
@@ -232,7 +232,6 @@ def _run_continuous_recognition(file_path: str, ext: str) -> Dict[str, Any]:
     return {
         "transcript": " ".join(transcript_segments).strip(),
         "duration_seconds": duration_seconds,
-        "audio_format":ext,
         "confidence": overall_confidence,
         "language": detected_language,
         "words": words_with_confidence,
@@ -420,6 +419,8 @@ stage_stt_hist = meter.create_histogram("stage_stt_ms")
 stage_language_hist = meter.create_histogram("stage_language_ms")
 stage_tts_hist = meter.create_histogram("stage_tts_ms")
 
+tracer = trace.get_tracer("memo-analyzer")
+
 def emit_pipeline_metrics(stt_result, language_result, tts_result, stage_timings, audio_format):
     #Call this at the end of /process after all three stages complete.
     attrs = {"audio_format": audio_format, "language": stt_result["language"]}
@@ -439,18 +440,6 @@ def emit_pipeline_metrics(stt_result, language_result, tts_result, stage_timings
     stage_stt_hist.record(stage_timings["stt_ms"], attrs)
     stage_language_hist.record(stage_timings["language_ms"], attrs)
     stage_tts_hist.record(stage_timings["tts_ms"], attrs)
-
-async def timed_stage(fn, *args, **kwargs):
-    #Run fn(*args) and return (result, elapsed_ms)
-    start = time.perf_counter()
-    result = fn(*args, **kwargs)
-
-    # Only await it if it's an async coroutine/awaitable
-    if inspect.isawaitable(result):
-        result = await result
-    
-    elapsed_ms = (time.perf_counter() - start) * 1000
-    return result, elapsed_ms
 
 def format_list_naturally(items: list[str]) -> str:
     #Formats a list of strings with proper Oxford commas and 'and'.
@@ -492,54 +481,79 @@ def build_tts_summary(lang_result: dict, action_items: list[dict]) -> str:
 
     return " ".join(parts)
 
+def emit_pipeline_event(stt_result, lang_result, audio_format, success=True, error_stage=None, error_msg=None):
+    span = trace.get_current_span()
+    if success:
+        span.set_attribute("event.name", "pipeline_completed")
+        span.set_attribute("stt.confidence", stt_result["confidence"])
+        span.set_attribute("stt.language", stt_result["language"])
+        span.set_attribute("entities.count", len(lang_result["named_entities"]))
+        span.set_attribute("sentiment", lang_result["sentiment"]["overall"])
+        span.set_attribute("audio.format", audio_format)
+    else:
+        span.set_attribute("event.name", "pipeline_error")
+        span.set_attribute("error.stage", error_stage)
+        span.set_attribute("error.message", error_msg)
+        span.record_exception(Exception(error_msg))
+
 
 @app.post("/process")
-async def process(audio: UploadFile = File(...)) -> JSONResponse:
-    print("starting process endpoint")
+async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
+    audio_format = audio.filename.rsplit(".", 1)[-1].lower()
 
-    stt_result, stt_ms = await timed_stage(transcribe_audio, audio)
-    transcript = stt_result.get("transcript", "").strip()
+    with tracer.start_as_current_span("pipeline.process") as root_span:
+        root_span.set_attribute("audio.format", audio_format)
 
-    if not transcript:
-        # Bypass NLP and action extraction on silent/unrecognized audio
-        lang_result = {
-            "key_topics": [],
-            "named_entities": [],
-            "sentiment": {
-                "overall": "neutral",
-                "confidence_scores": {"positive": 0.0, "neutral": 1.0, "negative": 0.0},
-            },
-            "linked_entities": {"status": "skipped", "entities": [], "note": "Empty transcript."},
+        # Stage 1 — Speech-to-Text
+        with tracer.start_as_current_span("stage.speech_to_text") as stt_span:
+            t0 = time.perf_counter()
+            stt_result = await transcribe_audio(audio)
+            stt_ms = (time.perf_counter() - t0) * 1000
+            stt_span.set_attribute("stt.confidence", stt_result["confidence"])
+            stt_span.set_attribute(
+                "stt.word_count", len(stt_result["transcript"].split())
+            )
+            stt_span.set_attribute("duration_ms", stt_ms)
+
+        # Stage 2 — Language Analysis
+        with tracer.start_as_current_span("stage.language_analysis") as lang_span:
+            t0 = time.perf_counter()
+            lang_result = await analyze(TranscriptRequest(transcript=stt_result["transcript"]))
+            lang_ms = (time.perf_counter() - t0) * 1000
+            lang_span.set_attribute("entity_count", len(lang_result["named_entities"]))
+            lang_span.set_attribute("sentiment", lang_result["sentiment"]["overall"])
+            lang_span.set_attribute("duration_ms", lang_ms)
+        
+        #stage 2.5 - extract action items
+        action_items = await extract_action_items(stt_result["transcript"], lang_result)
+
+        # Stage 3 — Text-to-Speech
+        with tracer.start_as_current_span("stage.text_to_speech") as tts_span:
+            t0 = time.perf_counter()
+            summary = build_tts_summary(lang_result, action_items)
+            tts_result = get_summary_json(summary)
+            tts_ms = (time.perf_counter() - t0) * 1000
+            tts_span.set_attribute("char_count", len(summary))
+            tts_span.set_attribute("duration_ms", tts_ms)
+
+        # Emit all custom metrics and the completion event
+        emit_pipeline_metrics(
+            stt_result,
+            lang_result,
+            tts_result,
+            {"stt_ms": stt_ms, "language_ms": lang_ms, "tts_ms": tts_ms},
+            audio_format,
+        )
+        emit_pipeline_event(stt_result, lang_result, audio_format)
+
+        result = {
+            "pipeline_step_1": stt_result,
+            "pipeline_step_2": lang_result,
+            "tts_summary": summary,
+            "tts": tts_result,
+            "action_items": action_items,
         }
-        lang_ms = 0.0
-        action_items = []
-        tts_summary = "No speech was detected in your audio recording."
-    else:
-        lang_result, lang_ms = await timed_stage(analyze, TranscriptRequest(**stt_result))
-        action_items = await extract_action_items(transcript, lang_result)
-        print("creating tts summary")
-        tts_summary = build_tts_summary(lang_result, action_items)
-
-    tts_result, tts_ms = await timed_stage(get_summary_json, tts_summary)
-
-    emit_pipeline_metrics(
-        stt_result,
-        lang_result,
-        tts_result,
-        {"stt_ms": stt_ms, "language_ms": lang_ms, "tts_ms": tts_ms},
-        stt_result.get("audio_format", "unknown"),
-    )
-
-    print("stage timings:", stt_ms, lang_ms, tts_ms)
-
-    result = {
-        "pipeline_step_1": stt_result,
-        "pipeline_step_2": lang_result,
-        "tts_summary": tts_summary,
-        "tts": tts_result,
-        "action_items": action_items,
-    }
-    return JSONResponse(status_code=200, content=result)
+        return result
 
 
 """
