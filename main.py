@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, Dict, Optional, List
 
 import azure.cognitiveservices.speech as speechsdk
-from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile, Response
 from fastapi.responses import JSONResponse, FileResponse
 
@@ -22,22 +21,17 @@ from azure.core.exceptions import HttpResponseError
 from azure.ai.textanalytics import TextAnalyticsClient
 
 import re
-
 import base64
-
-#might not need these two 
-import io
-import wave
-
+import threading
 import subprocess
+import inspect
+import time
+from opentelemetry import metrics
 
-import shutil
 
-
-
-load_dotenv()
 
 app = FastAPI(title="Azure Speech Semester Project")
+
 
 """
 frontend
@@ -52,61 +46,75 @@ pipeline phase 1
 """
 
 MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
-ALLOWED_EXTENSIONS = {".wav", ".mp3", ".webm"}
-ALLOWED_CONTENT_TYPES = {"audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3", 'audio/webm'}
-
+ALLOWED_EXTENSIONS = {".mp3", ".webm", ".mp4", ".m4a", ".ogg", ".wav"}
+ALLOWED_CONTENT_TYPES = {
+    # .mp3
+    "audio/mpeg",
+    "audio/mp3",
+    # .webm
+    "audio/webm",
+    # .mp4
+    "audio/mp4",
+    # .m4a
+    "audio/x-m4a",
+    "audio/m4a",
+    # .ogg
+    "audio/ogg",
+     # .wav
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave"
+}
 
 
 def _build_audio_config(file_path: str, ext: str) -> speechsdk.audio.AudioConfig:
-    ext_lower = ext.lower()
+    print("building audio config")
 
-    if ext_lower in {".mp3", ".webm", ".mp4", ".m4a", ".ogg"}:
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if not ffmpeg_bin:
-            raise RuntimeError(
-                "ffmpeg binary not found on PATH. Install ffmpeg (e.g., `apt install ffmpeg` or `brew install ffmpeg`)."
-            )
-
-        cmd = [
-            ffmpeg_bin,
-            "-loglevel", "error",
-            "-i", file_path,
-            "-vn",
-            "-f", "s16le",
-            "-acodec", "pcm_s16le",
-            "-ar", "16000",
-            "-ac", "1",
-            "pipe:1",
-        ]
-        try:
-            result = subprocess.run(cmd, check=True, capture_output=True)
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"FFmpeg decode failed: {e.stderr.decode(errors='replace')}") from e
-
-        pcm_bytes = result.stdout
-        if not pcm_bytes:
-            raise ValueError(f"Decoded audio is empty (0 bytes) for file: {file_path}")
-
-        stream_format = speechsdk.audio.AudioStreamFormat(
-            samples_per_second=16000, bits_per_sample=16, channels=1
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError(
+            "ffmpeg binary not found on PATH. Install ffmpeg (e.g., `apt install ffmpeg` or `brew install ffmpeg`)."
         )
-        push_stream = speechsdk.audio.PushAudioInputStream(
-            stream_format=stream_format
-        )
-        push_stream.write(pcm_bytes)
-        push_stream.close()
 
-        audio_config = speechsdk.audio.AudioConfig(stream=push_stream)
-        # Attach stream to audio_config to prevent premature garbage collection
-        audio_config._push_stream = push_stream
-        return audio_config
+    cmd = [
+        ffmpeg_bin,
+        "-loglevel", "error",
+        "-i", file_path,
+        "-vn",
+        "-f", "s16le",
+        "-acodec", "pcm_s16le",
+        "-ar", "16000",
+        "-ac", "1",
+        "pipe:1",
+    ]
+    try:
+        result = subprocess.run(cmd, check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        print("FFmpeg audio decode failed")
+        raise RuntimeError(f"FFmpeg decode failed: {e.stderr.decode(errors='replace')}") from e
 
-    return speechsdk.audio.AudioConfig(filename=file_path)
+    pcm_bytes = result.stdout
+    if not pcm_bytes:
+        print("decoded audio file is empty")
+        raise ValueError(f"Decoded audio is empty (0 bytes) for file: {file_path}")
 
+    stream_format = speechsdk.audio.AudioStreamFormat(
+        samples_per_second=16000, bits_per_sample=16, channels=1
+    )
+    push_stream = speechsdk.audio.PushAudioInputStream(
+        stream_format=stream_format
+    )
+    push_stream.write(pcm_bytes)
+    push_stream.close()
+
+    audio_config = speechsdk.audio.AudioConfig(stream=push_stream)
+    # Attach stream to audio_config to prevent premature garbage collection
+    audio_config._push_stream = push_stream
+    return audio_config
 
 
 def _run_continuous_recognition(file_path: str, ext: str) -> Dict[str, Any]:
-    """Runs Azure continuous speech recognition synchronously inside a worker thread."""
+    #Runs Azure continuous speech recognition synchronously inside a worker thread.
     speech_key = os.getenv("AZURE_SPEECH_KEY")
     speech_region = os.getenv("AZURE_SPEECH_REGION")
 
@@ -122,7 +130,7 @@ def _run_continuous_recognition(file_path: str, ext: str) -> Dict[str, Any]:
 
     # Configure candidate languages (up to 4 allowed in continuous recognition)
     auto_detect_config = speechsdk.languageconfig.AutoDetectSourceLanguageConfig(
-        languages=["en-US" ]#, "es-ES", "fr-FR", "de-DE"] #TODO dont need for testing
+        languages=["en-US", "es-ES", "fr-FR", "de-DE"]
     )
 
     audio_config = _build_audio_config(file_path, ext)
@@ -141,7 +149,6 @@ def _run_continuous_recognition(file_path: str, ext: str) -> Dict[str, Any]:
     error_message: str | None = None
 
     # Use an asyncio/threading event to block until the audio stream finishes
-    import threading
 
     done_event = threading.Event()
 
@@ -222,42 +229,39 @@ def _run_continuous_recognition(file_path: str, ext: str) -> Dict[str, Any]:
         else 0.0
     )
 
-    #TODO missing several sections - durationSeconds, confidence
     return {
         "transcript": " ".join(transcript_segments).strip(),
         "duration_seconds": duration_seconds,
+        "audio_format":ext,
         "confidence": overall_confidence,
         "language": detected_language,
         "words": words_with_confidence,
     }
 
-"""
-TODO format for json response:
-"transcript": "Meeting starts at 3pm. Please review the proposal before
-then.",
-"language": "en-US",
-"duration_seconds": 4.2,
-"confidence": 0.94,
-"words": [
-{ "word": "Meeting", "offset": 0.0, "duration": 0.32, "confidence": 0.98 },
-...]
 
-"""
+
 
 @app.post("/transcribe")
 async def transcribe_audio(audio: UploadFile = File(...)) -> Dict[str, Any]: #-> JSONResponse:
     # 1. Validate file extension & MIME type
+    print("beginning transcribe endpoint")
     filename = audio.filename or ""
     ext = Path(filename).suffix.lower()
+    raw_content_type = (audio.content_type or "").split(";")[0].strip().lower()
 
-    if ext not in ALLOWED_EXTENSIONS and audio.content_type not in ALLOWED_CONTENT_TYPES:
+    print("testing logs")
+
+    if ext not in ALLOWED_EXTENSIONS and raw_content_type not in ALLOWED_CONTENT_TYPES:
+        print("invalid ext:", ext, "content type", audio.content_type)
         raise HTTPException(
             status_code=400,
             detail="Invalid file type. Only WAV and MP3 files are supported.",
         )
 
     # Default extension fallback if uploaded via raw MIME type without extension
+    #TODO can i delete this it seems bad?
     if ext not in ALLOWED_EXTENSIONS:
+        print("assigning mime type")
         ext = ".mp3" if audio.content_type in {"audio/mpeg", "audio/mp3"} else ".wav"
 
     temp_file_path: str | None = None
@@ -279,7 +283,6 @@ async def transcribe_audio(audio: UploadFile = File(...)) -> Dict[str, Any]: #->
 
         # 3. Offload blocking Azure SDK event loop to a background thread
         result = await asyncio.to_thread(_run_continuous_recognition, temp_file_path, ext)
-        #return JSONResponse(status_code=200, content=result) #TODO TESTING
         return result
 
     except HTTPException:
@@ -310,17 +313,15 @@ if not endpoint or not key:
 
 client = TextAnalyticsClient(endpoint=endpoint, credential=AzureKeyCredential(key))
 
-
-# Request Model
-#TODO do this for the other one also 
 class TranscriptRequest(BaseModel):
     transcript: str
 
-
 @app.post("/analyze")
 async def analyze(payload: TranscriptRequest) -> Dict[str, Any]:
-    #TODO change so this takes the "transcript" field of the prev json blob
+    print("starting analyze endpoint")
     if not payload.transcript.strip():
+        #TODO handle this more gracefully
+        print("transcription empty")
         raise HTTPException(status_code=400, detail="The 'transcript' field cannot be empty.")
 
     documents = [payload.transcript]
@@ -400,57 +401,143 @@ async def analyze(payload: TranscriptRequest) -> Dict[str, Any]:
         "sentiment": sentiment,
         "linked_entities": linked_entities_result
     }
-    #TODO change object type to JsonResponse for consistency 
-    # format: return JSONResponse(status_code=200, content=result)
 
 """
 pipeline - process
 """
 
+# Get the meter — do this once at module level, outside any function
+meter = metrics.get_meter("memo-analyzer")
+# Create metric instruments — also at module level
+stt_confidence_gauge = meter.create_gauge("stt_confidence")
+stt_duration_gauge = meter.create_gauge("stt_duration_seconds")
+stt_word_count_gauge = meter.create_gauge("stt_word_count")
+entity_count_gauge = meter.create_gauge("language_entity_count")
+keyphrase_count_gauge = meter.create_gauge("language_keyphrase_count")
+sentiment_gauge = meter.create_gauge("language_sentiment")
+tts_char_count_gauge = meter.create_gauge("tts_char_count")
+stage_stt_hist = meter.create_histogram("stage_stt_ms")
+stage_language_hist = meter.create_histogram("stage_language_ms")
+stage_tts_hist = meter.create_histogram("stage_tts_ms")
+
+def emit_pipeline_metrics(stt_result, language_result, tts_result, stage_timings, audio_format):
+    #Call this at the end of /process after all three stages complete.
+    attrs = {"audio_format": audio_format, "language": stt_result["language"]}
+    # STT metrics
+    stt_confidence_gauge.set(stt_result["confidence"], attrs)
+    stt_duration_gauge.set(stt_result["duration_seconds"], attrs)
+    stt_word_count_gauge.set(len(stt_result["transcript"].split()), attrs)
+    # Language metrics
+    entity_count_gauge.set(len(language_result["named_entities"]), attrs)
+    keyphrase_count_gauge.set(len(language_result["key_topics"]), attrs)
+    sentiment_map = {"positive": 1.0, "neutral": 0.0, "negative": -1.0}
+    overall_sentiment = language_result["sentiment"].get("overall", "neutral")
+    sentiment_gauge.set(sentiment_map.get(overall_sentiment, 0.0), attrs)
+    # TTS metrics
+    tts_char_count_gauge.set(tts_result["char_count"], attrs)
+    # Per-stage latency histograms
+    stage_stt_hist.record(stage_timings["stt_ms"], attrs)
+    stage_language_hist.record(stage_timings["language_ms"], attrs)
+    stage_tts_hist.record(stage_timings["tts_ms"], attrs)
+
+async def timed_stage(fn, *args, **kwargs):
+    #Run fn(*args) and return (result, elapsed_ms)
+    start = time.perf_counter()
+    result = fn(*args, **kwargs)
+
+    # Only await it if it's an async coroutine/awaitable
+    if inspect.isawaitable(result):
+        result = await result
+    
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    return result, elapsed_ms
+
+def format_list_naturally(items: list[str]) -> str:
+    #Formats a list of strings with proper Oxford commas and 'and'.
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return f"{', '.join(items[:-1])}, and {items[-1]}"
+
+def build_tts_summary(lang_result: dict, action_items: list[dict]) -> str:
+    #Builds a natural-sounding text-to-speech summary from analysis results.
+    parts = []
+
+    # 1. Topics
+    topics = [t.strip() for t in lang_result.get("key_topics", []) if t]
+    if topics:
+        topic_word = "topic" if len(topics) == 1 else "topics"
+        parts.append(f"Your memo mentions {len(topics)} key {topic_word}: {format_list_naturally(topics)}.")
+
+    # 2. Tone
+    overall_tone = lang_result.get("sentiment", {}).get("overall", "neutral")
+    parts.append(f"The overall tone is {overall_tone}.")
+
+    # 3. Action Items (cleaned to ensure single trailing periods)
+    tasks = [
+        item.get("task", "").strip().rstrip(".") 
+        for item in action_items 
+        if item.get("task")
+    ]
+    
+    if tasks:
+        item_word = "item" if len(tasks) == 1 else "items"
+        formatted_tasks = ". ".join(tasks) + "."
+        parts.append(f"You have {len(tasks)} action {item_word}: {formatted_tasks}")
+    else:
+        parts.append("You have no action items.")
+
+    return " ".join(parts)
+
+
 @app.post("/process")
 async def process(audio: UploadFile = File(...)) -> JSONResponse:
-    audio_results = await transcribe_audio(audio)
-    payload = TranscriptRequest(**audio_results)
-    analysis = await analyze(payload)   
-    action_items = await extract_action_items(audio_results.get("transcript"), analysis) 
+    print("starting process endpoint")
 
-    #generate tts summary
-    """
-    sample:
-    "Your memo mentions 3 key topics: project deadline, budget approval, and Q3
-    review.
-    The overall tone is neutral. I detected 2 people, 1 organization, and 1 date."
-    """
-    topics = analysis.get("key_topics", [])
-    tts_summary = f"Your memo mentions {len(topics)} key topics: "
-    #TODO if length is 1, should not be a list.
-    if (len(topics) > 0):
-        if (len(topics) > 1):
-            for i in range(0, len(topics) - 1):
-                tts_summary += topics[i] + ", "
-            tts_summary += "and " + topics[len(topics) - 1] + ". "
-        else: 
-            tts_summary += topics[0] + ". "
-    overall_tone = analysis.get("sentiment", {}).get("overall", "neutral")
-    tts_summary += f"The overall tone is {overall_tone}. "
-    #TODO not sure how to do the people and org thing
+    stt_result, stt_ms = await timed_stage(transcribe_audio, audio)
+    transcript = stt_result.get("transcript", "").strip()
 
-    #TODO maybe should not be plural by default
-    tts_summary += f"You have {len(action_items)} action items. "
-    #todo, all action items are full sentances (end with periods)
-    if(len(action_items) > 0):
-        if (len(action_items) > 1):
-            for i in range(0, len(action_items) - 1):
-                tts_summary += action_items[i].get("task") + ", "
-            tts_summary += "and " + action_items[len(action_items) - 1].get("task") + ". "
-        else:
-            tts_summary += action_items[0].get("task")
-    #return all results as a json summary
+    if not transcript:
+        # Bypass NLP and action extraction on silent/unrecognized audio
+        lang_result = {
+            "key_topics": [],
+            "named_entities": [],
+            "sentiment": {
+                "overall": "neutral",
+                "confidence_scores": {"positive": 0.0, "neutral": 1.0, "negative": 0.0},
+            },
+            "linked_entities": {"status": "skipped", "entities": [], "note": "Empty transcript."},
+        }
+        lang_ms = 0.0
+        action_items = []
+        tts_summary = "No speech was detected in your audio recording."
+    else:
+        lang_result, lang_ms = await timed_stage(analyze, TranscriptRequest(**stt_result))
+        action_items = await extract_action_items(transcript, lang_result)
+        print("creating tts summary")
+        tts_summary = build_tts_summary(lang_result, action_items)
+
+    tts_result, tts_ms = await timed_stage(get_summary_json, tts_summary)
+
+    emit_pipeline_metrics(
+        stt_result,
+        lang_result,
+        tts_result,
+        {"stt_ms": stt_ms, "language_ms": lang_ms, "tts_ms": tts_ms},
+        stt_result.get("audio_format", "unknown"),
+    )
+
+    print("stage timings:", stt_ms, lang_ms, tts_ms)
+
     result = {
-        "pipeline_step_1": audio_results,
-        "pipeline_step_2": analysis,
+        "pipeline_step_1": stt_result,
+        "pipeline_step_2": lang_result,
+        "tts_summary": tts_summary,
+        "tts": tts_result,
         "action_items": action_items,
-        "tts_summary": tts_summary
     }
     return JSONResponse(status_code=200, content=result)
 
@@ -481,13 +568,14 @@ async def extract_action_items( transcript: str, nlp_data: Dict[str, Any] ) -> L
     Combines transcript sentences with Azure AI Language entities & key phrases
     to isolate actionable tasks, assignees, and due dates.
     """
+    print("starting action item extraction")
     if not transcript.strip():
         return []
 
     # Split transcript into sentences
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", transcript) if s.strip()]
 
-    entities = nlp_data.get("entities", [])
+    entities = nlp_data.get("named_entities", [])
     key_phrases = nlp_data.get("key_topics", [])
 
     # Group recognized entities by category
@@ -518,7 +606,7 @@ async def extract_action_items( transcript: str, nlp_data: Dict[str, Any] ) -> L
                     due_date=matched_due_date,
                     related_topics=matched_topics,
                     source_sentence=sentence,
-                ).dict()
+                ).model_dump()
             )
 
     return action_items
@@ -526,10 +614,6 @@ async def extract_action_items( transcript: str, nlp_data: Dict[str, Any] ) -> L
 """
 summary speech-to-text
 """
-
-
-class SummaryRequest(BaseModel):
-    summary: str
 
 def synthesize_text_to_mp3(text: str, voice_name: str = "en-US-GuyNeural") -> bytes:
     speech_config = speechsdk.SpeechConfig(subscription=os.environ.get("AZURE_SPEECH_KEY"), region=os.environ.get("AZURE_SPEECH_REGION"))
@@ -552,21 +636,23 @@ def synthesize_text_to_mp3(text: str, voice_name: str = "en-US-GuyNeural") -> by
         cancellation = result.cancellation_details
         raise RuntimeError(f"Synthesis canceled: {cancellation.reason} - {cancellation.error_details}")
 
-"""
+
 # Approach A: Return Base64-encoded audio in a JSON response
 @app.post("/api/summary")
-def get_summary_json(payload: SummaryRequest):
+def get_summary_json(text: str = "Here is your generated summary."):
+    print("tts summary json")
     try:
-        audio_bytes = synthesize_text_to_mp3(payload.summary)
+        audio_bytes = synthesize_text_to_mp3(text)
         audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
         return {
-            "summary": payload.summary,
             "audioBase64": audio_b64,
-            "mimeType": "audio/mpeg"
+            "mimeType": "audio/mpeg",
+            "char_count": len(text),
         }
     except Exception as e:
+        print("tts json error", str(e))
         raise HTTPException(status_code=500, detail=str(e))
-"""
+
 
 # Approach B: Stream binary MP3 directly to an HTML5 <audio> tag
 @app.get("/summary-audio")

@@ -517,10 +517,14 @@
         actionList.appendChild(li);
       });
 
-      // TTS Audio Player (GET /summary-audio)
+      // TTS Audio Player 
       const ttsPlayer = document.getElementById('ttsPlayer');
-      const queryParam = data.tts_summary ? `?text=${encodeURIComponent(data.tts_summary)}` : ``;
-      ttsPlayer.src = `/summary-audio${queryParam}`;
+      //const queryParam = data.tts_summary ? `?text=${encodeURIComponent(data.tts_summary)}` : ``;
+      //ttsPlayer.src = data.tss.audioBase64//`data:audio/mp3;base64,${data.tss.audioBase64}`;//`/summary-audio${queryParam}`;
+      if (data.tts?.audioBase64) {
+        const mimeType = data.tts.mimeType || 'audio/mpeg';
+        ttsPlayer.src = `data:${mimeType};base64,${data.tts.audioBase64}`;
+      }
     }
 
     // --- 5. Fetch & Select Previous Reports ---
