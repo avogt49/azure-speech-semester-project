@@ -27,6 +27,8 @@ import subprocess
 import inspect
 import time
 from opentelemetry import metrics, trace
+from collections import defaultdict
+import statistics
 
 
 
@@ -496,10 +498,47 @@ def emit_pipeline_event(stt_result, lang_result, audio_format, success=True, err
         span.set_attribute("error.message", error_msg)
         span.record_exception(Exception(error_msg))
 
+# At module level — in-memory session log
+session_log = []
+
+def log_pipeline_call(stt_result, lang_result, timings):
+    #Call this at the end of every /process execution.
+    session_log.append({
+        "confidence": stt_result["confidence"],
+        "language": stt_result["language"],
+        "entity_count": len(lang_result["named_entities"]),
+        "sentiment": lang_result["sentiment"]["overall"],
+        "stt_ms": timings["stt_ms"],
+        "language_ms": timings["language_ms"],
+        "tts_ms": timings["tts_ms"],
+    })
+
+@app.get("/telemetry-summary")
+async def telemetry_summary() -> Dict[str, Any]:
+    if not session_log:
+        return {"message": "No calls yet"}
+    
+    confidences = [e["confidence"] for e in session_log]
+    
+    return {
+        "total_calls": len(session_log),
+        "avg_confidence": round(statistics.mean(confidences), 3),
+        "min_confidence": round(min(confidences), 3),
+        "p95_stt_ms": round(
+            sorted([e["stt_ms"] for e in session_log])[int(len(session_log) * 0.95) - 1], 
+            1
+        ),
+        "sentiment_breakdown": {
+            s: sum(1 for e in session_log if e["sentiment"] == s) 
+            for s in ["positive", "neutral", "negative"]
+        },
+        "calls": session_log[-10:]  # last 10
+    }
+
 
 @app.post("/process")
 async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
-    audio_format = audio.filename.rsplit(".", 1)[-1].lower()
+    audio_format = Path(audio.filename or "").suffix.lstrip(".").lower() or "unknown"
 
     with tracer.start_as_current_span("pipeline.process") as root_span:
         root_span.set_attribute("audio.format", audio_format)
@@ -553,6 +592,9 @@ async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
             "tts": tts_result,
             "action_items": action_items,
         }
+
+        log_pipeline_call(stt_result, lang_result, {"stt_ms": stt_ms, "language_ms": lang_ms, "tts_ms": tts_ms},)
+
         return result
 
 
