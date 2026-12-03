@@ -355,12 +355,13 @@
     </section>
   </main>
 
-    <script>
+     <script>
     // State
     let mediaRecorder = null;
     let audioChunks = [];
     let selectedAudioBlob = null;
     let selectedFilename = 'recording.webm';
+    let activeReportId = null;
 
     // DOM Elements
     const recordBtn = document.getElementById('recordBtn');
@@ -390,18 +391,15 @@
           selectedAudioBlob = new Blob(audioChunks, { type: 'audio/webm' });
           selectedFilename = `memo_${Date.now()}.webm`;
 
-          // Clear file input if user recorded instead
           fileInput.value = '';
           fileStatus.textContent = 'Accepted formats: .wav, .mp3';
 
-          // Show audio preview
           previewPlayer.src = URL.createObjectURL(selectedAudioBlob);
           previewPlayer.classList.remove('hidden');
 
           recordStatus.textContent = 'Recording ready to submit.';
           submitBtn.disabled = false;
 
-          // Stop microphone tracks
           stream.getTracks().forEach(track => track.stop());
         };
 
@@ -436,7 +434,6 @@
       selectedAudioBlob = file;
       selectedFilename = file.name;
 
-      // Reset recorder preview
       previewPlayer.classList.add('hidden');
       recordStatus.textContent = 'Ready to record';
 
@@ -449,10 +446,11 @@
       if (!selectedAudioBlob) return;
 
       submitBtn.disabled = true;
-      submitStatus.textContent = 'Processing audio... Please wait.';
+      submitStatus.textContent = 'Processing and saving to database... Please wait.';
 
       const formData = new FormData();
-      formData.append('audio', selectedAudioBlob);
+      // Pass selectedFilename so Cosmos DB stores the generated or uploaded name
+      formData.append('audio', selectedAudioBlob, selectedFilename);
 
       try {
         const response = await fetch('/process', {
@@ -460,12 +458,16 @@
           body: formData
         });
 
-        if (!response.ok) throw new Error(`Server error: ${response.status}`);
+        if (!response.ok) {
+          const errData = await response.json().catch(() => ({}));
+          throw new Error(errData.detail || `Server error: ${response.status}`);
+        }
 
         const data = await response.json();
+        activeReportId = data.report_id;
         renderResults(data);
-        submitStatus.textContent = 'Analysis complete.';
-        fetchReports(); // Refresh sidebar
+        submitStatus.textContent = 'Analysis complete and saved to database.';
+        await fetchReports(); // Refresh sidebar and highlight new report
       } catch (err) {
         console.error(err);
         submitStatus.textContent = `Error: ${err.message}`;
@@ -474,22 +476,23 @@
       }
     });
 
-    // --- 4. Render Results & Fetch TTS Audio ---
+    // --- 4. Render Results ---
     function renderResults(data) {
       resultsPanel.classList.remove('hidden');
 
       // Transcript
-      //TODO update this to actually match the json response?
-      document.getElementById('transcriptText').textContent = data.pipeline_step_1.transcript || 'No transcript available.';
+      const transcript = data.pipeline_step_1?.transcript || 'No transcript available.';
+      document.getElementById('transcriptText').textContent = transcript;
 
       // Sentiment
+      const sentiment = data.pipeline_step_2?.sentiment?.overall;
       document.getElementById('sentimentScore').textContent =
-        data.pipeline_step_2.sentiment.overall !== undefined ? data.pipeline_step_2.sentiment.overall : 'N/A';
+        sentiment !== undefined ? sentiment.toUpperCase() : 'N/A';
 
       // Key Phrases
       const tagsContainer = document.getElementById('keyPhrasesContainer');
       tagsContainer.innerHTML = '';
-      (data.pipeline_step_2.key_topics || []).forEach(phrase => {
+      (data.pipeline_step_2?.key_topics || []).forEach(phrase => {
         const span = document.createElement('span');
         span.className = 'tag';
         span.textContent = phrase;
@@ -499,7 +502,7 @@
       // Named Entities
       const tbody = document.getElementById('entitiesTableBody');
       tbody.innerHTML = '';
-      (data.pipeline_step_2.named_entities || []).forEach(ent => {
+      (data.pipeline_step_2?.named_entities || []).forEach(ent => {
         const tr = document.createElement('tr');
         tr.innerHTML = `
           <td>${escapeHtml(ent.text || '')}</td>
@@ -511,24 +514,32 @@
       // Action Items
       const actionList = document.getElementById('actionItemsList');
       actionList.innerHTML = '';
-      (data.action_items || []).forEach(item => {
-        const li = document.createElement('li');
-        li.textContent = item.task;
-        actionList.appendChild(li);
-      });
+      const actions = data.action_items || [];
+      if (actions.length === 0) {
+        actionList.innerHTML = '<li>No action items detected.</li>';
+      } else {
+        actions.forEach(item => {
+          const li = document.createElement('li');
+          let text = item.task;
+          if (item.assignee) text += ` (Assignee: ${item.assignee})`;
+          if (item.due_date) text += ` [Due: ${item.due_date}]`;
+          li.textContent = text;
+          actionList.appendChild(li);
+        });
+      }
 
-      // TTS Audio Player 
+      // TTS Audio Player
       const ttsPlayer = document.getElementById('ttsPlayer');
-      //const queryParam = data.tts_summary ? `?text=${encodeURIComponent(data.tts_summary)}` : ``;
-      //ttsPlayer.src = data.tss.audioBase64//`data:audio/mp3;base64,${data.tss.audioBase64}`;//`/summary-audio${queryParam}`;
       if (data.tts?.audioBase64) {
         const mimeType = data.tts.mimeType || 'audio/mpeg';
         ttsPlayer.src = `data:${mimeType};base64,${data.tts.audioBase64}`;
+      } else {
+        ttsPlayer.removeAttribute('src');
+        ttsPlayer.load();
       }
     }
 
-    // --- 5. Fetch & Select Previous Reports ---
-    // TODO temporary implementation - the data structure may change as the database is implemented
+    // --- 5. Fetch & Select Previous Reports from Cosmos DB ---
     async function fetchReports() {
       try {
         const response = await fetch('/reports');
@@ -544,15 +555,29 @@
         reports.forEach(report => {
           const li = document.createElement('li');
           li.className = 'report-item';
+          if (report.id === activeReportId) {
+            li.classList.add('active');
+          }
+
+          const formattedDate = report.created_at
+            ? new Date(report.created_at).toLocaleString(undefined, {
+                month: 'short', day: 'numeric', year: 'numeric',
+                hour: '2-digit', minute: '2-digit'
+              })
+            : '';
+
           li.innerHTML = `
             <div class="report-title">${escapeHtml(report.title || `Report #${report.id}`)}</div>
-            <div class="report-date">${escapeHtml(report.created_at || '')}</div>
+            <div class="report-date">${escapeHtml(formattedDate)}</div>
           `;
+
           li.addEventListener('click', () => {
+            activeReportId = report.id;
             document.querySelectorAll('.report-item').forEach(el => el.classList.remove('active'));
             li.classList.add('active');
-            loadReportDetails(report);
+            loadReportDetails(report.id);
           });
+
           reportList.appendChild(li);
         });
       } catch (err) {
@@ -561,20 +586,17 @@
       }
     }
 
-    // TODO also temporary 
-    async function loadReportDetails(reportSummary) {
-      if (reportSummary.transcript) {
-        renderResults(reportSummary);
-        return;
-      }
-
+    async function loadReportDetails(reportId) {
+      submitStatus.textContent = 'Loading saved report...';
       try {
-        const res = await fetch(`/reports/${encodeURIComponent(reportSummary.id)}`);
+        const res = await fetch(`/reports/${encodeURIComponent(reportId)}`);
         if (!res.ok) throw new Error('Failed to fetch report details');
         const fullReport = await res.json();
         renderResults(fullReport);
+        submitStatus.textContent = `Viewing saved report: ${fullReport.title || reportId}`;
       } catch (err) {
         console.error(err);
+        submitStatus.textContent = `Error loading report: ${err.message}`;
       }
     }
 

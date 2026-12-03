@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional, List
 
 import azure.cognitiveservices.speech as speechsdk
 from fastapi import FastAPI, File, HTTPException, UploadFile, Response
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import FileResponse
 
 from pydantic import BaseModel
 from azure.core.credentials import AzureKeyCredential
@@ -24,15 +24,31 @@ import re
 import base64
 import threading
 import subprocess
-import inspect
 import time
 from opentelemetry import metrics, trace
-from collections import defaultdict
 import statistics
+
+import uuid
+from datetime import datetime, timezone
+from azure.cosmos import CosmosClient 
+from azure.cosmos import exceptions as cosmos_exceptions
 
 
 
 app = FastAPI(title="Azure Speech Semester Project")
+
+# Initialize the Azure Cosmos DB Client
+COSMOS_ENDPOINT = os.getenv("AZURE_COSMOS_ENDPOINT")
+COSMOS_KEY = os.getenv("AZURE_COSMOS_KEY")
+COSMOS_DB_NAME = os.getenv("AZURE_COSMOS_DATABASE", "SpeechProjectDB")
+COSMOS_CONTAINER_NAME = os.getenv("AZURE_COSMOS_CONTAINER", "Reports")
+
+if not COSMOS_ENDPOINT or not COSMOS_KEY:
+    raise RuntimeError("Missing AZURE_COSMOS_ENDPOINT or AZURE_COSMOS_KEY environment variables.")
+
+cosmos_client = CosmosClient(COSMOS_ENDPOINT, credential=COSMOS_KEY)
+cosmos_database = cosmos_client.get_database_client(COSMOS_DB_NAME)
+cosmos_container = cosmos_database.get_container_client(COSMOS_CONTAINER_NAME)
 
 
 """
@@ -259,12 +275,6 @@ async def transcribe_audio(audio: UploadFile = File(...)) -> Dict[str, Any]: #->
             detail="Invalid file type. Only WAV and MP3 files are supported.",
         )
 
-    # Default extension fallback if uploaded via raw MIME type without extension
-    #TODO can i delete this it seems bad?
-    if ext not in ALLOWED_EXTENSIONS:
-        print("assigning mime type")
-        ext = ".mp3" if audio.content_type in {"audio/mpeg", "audio/mp3"} else ".wav"
-
     temp_file_path: str | None = None
 
     try:
@@ -420,6 +430,7 @@ tts_char_count_gauge = meter.create_gauge("tts_char_count")
 stage_stt_hist = meter.create_histogram("stage_stt_ms")
 stage_language_hist = meter.create_histogram("stage_language_ms")
 stage_tts_hist = meter.create_histogram("stage_tts_ms")
+stage_db_hist = meter.create_histogram("stage_db_ms")
 
 tracer = trace.get_tracer("memo-analyzer")
 
@@ -538,6 +549,7 @@ async def telemetry_summary() -> Dict[str, Any]:
 
 @app.post("/process")
 async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
+    filename = audio.filename or "recording.webm"
     audio_format = Path(audio.filename or "").suffix.lstrip(".").lower() or "unknown"
 
     with tracer.start_as_current_span("pipeline.process") as root_span:
@@ -575,6 +587,30 @@ async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
             tts_span.set_attribute("char_count", len(summary))
             tts_span.set_attribute("duration_ms", tts_ms)
 
+        # Stage 4 — Save to Cosmos DB
+        with tracer.start_as_current_span("stage.cosmos_db_save") as db_span:
+            t0 = time.perf_counter()
+            try:
+                report_id = await save_report_to_cosmos(
+                    filename=filename,
+                    stt_result=stt_result,
+                    lang_result=lang_result,
+                    summary=summary,
+                    tts_result=tts_result,
+                    action_items=action_items,
+                )
+            except cosmos_exceptions.CosmosHttpResponseError as db_err:
+                db_span.record_exception(db_err)
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to save report to Cosmos DB: {db_err.message}",
+                ) from db_err
+            
+            db_ms = (time.perf_counter() - t0) * 1000
+            db_span.set_attribute("cosmos.report_id", report_id)
+            db_span.set_attribute("duration_ms", db_ms)
+            stage_db_hist.record(db_ms, {"audio_format": audio_format, "language": stt_result["language"]})
+
         # Emit all custom metrics and the completion event
         emit_pipeline_metrics(
             stt_result,
@@ -586,6 +622,7 @@ async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
         emit_pipeline_event(stt_result, lang_result, audio_format)
 
         result = {
+            "report_id": report_id,
             "pipeline_step_1": stt_result,
             "pipeline_step_2": lang_result,
             "tts_summary": summary,
@@ -720,8 +757,87 @@ def get_summary_audio(text: str = "Here is your generated summary."):
         raise HTTPException(status_code=500, detail=str(e))
 
 """
-TODO - add a GET /reports and GET /reports/{id}, where first one returns 
-like a list of titles and the second one returns all of the stored details
-for that report 
-- then make sure the data structure aggrees with the front end
+save report to cosmos db
 """
+async def save_report_to_cosmos(
+    filename: str,
+    stt_result: Dict[str, Any],
+    lang_result: Dict[str, Any],
+    summary: str,
+    tts_result: Dict[str, Any],
+    action_items: List[Dict[str, Any]],
+) -> str:
+    """Saves the processed pipeline result as a document in Azure Cosmos DB."""
+    report_id = str(uuid.uuid4())
+    
+    # Generate a clean title from key topics or fallback to filename
+    topics = lang_result.get("key_topics", [])
+    title = f"Memo: {', '.join(topics[:3])}" if topics else f"Audio Report ({filename})"
+
+    document = {
+        "id": report_id,  # Required by Cosmos DB
+        "title": title,
+        "filename": filename,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "pipeline_step_1": stt_result,
+        "pipeline_step_2": lang_result,
+        "tts_summary": summary,
+        "tts": tts_result,
+        "action_items": action_items,
+    }
+
+    cosmos_container.create_item(body=document)
+    return report_id
+
+
+"""
+reports retrieval endpoints
+"""
+
+class ReportSummary(BaseModel):
+    id: str
+    title: str
+    created_at: Optional[str] = None
+    filename: Optional[str] = None
+
+
+@app.get("/reports", response_model=List[ReportSummary])
+async def list_reports() -> List[Dict[str, Any]]:
+    """Returns a list of all saved report IDs and titles, newest first."""
+    query = "SELECT c.id, c.title, c.created_at, c.filename FROM c ORDER BY c.created_at DESC"
+    
+    try:
+        items = list(
+            cosmos_container.query_items(
+                query=query,
+                enable_cross_partition_query=True,
+            )
+        )
+        return items
+    except cosmos_exceptions.CosmosHttpResponseError as db_err:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to fetch reports from Cosmos DB: {db_err.message}",
+        ) from db_err
+
+
+@app.get("/reports/{report_id}")
+async def get_report_by_id(report_id: str) -> Dict[str, Any]:
+    """Returns the complete stored report document for a given report ID."""
+    try:
+        # Since your container's partition key is /id, pass report_id for both item and partition_key
+        report = cosmos_container.read_item(
+            item=report_id,
+            partition_key=report_id,
+        )
+        return report
+    except cosmos_exceptions.CosmosResourceNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Report with id '{report_id}' not found.",
+        )
+    except cosmos_exceptions.CosmosHttpResponseError as db_err:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to retrieve report from Cosmos DB: {db_err.message}",
+        ) from db_err
