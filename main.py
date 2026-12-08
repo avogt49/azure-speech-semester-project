@@ -33,6 +33,9 @@ from datetime import datetime, timezone
 from azure.cosmos import CosmosClient 
 from azure.cosmos import exceptions as cosmos_exceptions
 
+from azure.storage.blob import BlobServiceClient, ContentSettings
+from azure.core.exceptions import ResourceExistsError
+
 
 
 app = FastAPI(title="Azure Speech Semester Project")
@@ -50,6 +53,22 @@ cosmos_client = CosmosClient(COSMOS_ENDPOINT, credential=COSMOS_KEY)
 cosmos_database = cosmos_client.get_database_client(COSMOS_DB_NAME)
 cosmos_container = cosmos_database.get_container_client(COSMOS_CONTAINER_NAME)
 
+
+# Initialize the Azure Blob Storage Client
+STORAGE_CONNECTION_STRING = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
+STORAGE_CONTAINER_NAME = os.getenv("AZURE_STORAGE_CONTAINER", "tts-audio")
+
+if not STORAGE_CONNECTION_STRING:
+    raise RuntimeError("Missing AZURE_STORAGE_CONNECTION_STRING environment variable.")
+
+blob_service_client = BlobServiceClient.from_connection_string(STORAGE_CONNECTION_STRING)
+blob_container_client = blob_service_client.get_container_client(STORAGE_CONTAINER_NAME)
+
+# Ensure the container exists on startup
+try:
+    blob_container_client.create_container(public_access="blob")
+except ResourceExistsError:
+    pass
 
 """
 frontend
@@ -551,6 +570,7 @@ async def telemetry_summary() -> Dict[str, Any]:
 async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
     filename = audio.filename or "recording.webm"
     audio_format = Path(audio.filename or "").suffix.lstrip(".").lower() or "unknown"
+    report_id = str(uuid.uuid4())
 
     with tracer.start_as_current_span("pipeline.process") as root_span:
         root_span.set_attribute("audio.format", audio_format)
@@ -578,20 +598,31 @@ async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
         #stage 2.5 - extract action items
         action_items = await extract_action_items(stt_result["transcript"], lang_result)
 
-        # Stage 3 — Text-to-Speech
+        # Stage 3 — Text-to-Speech & Blob Upload
         with tracer.start_as_current_span("stage.text_to_speech") as tts_span:
             t0 = time.perf_counter()
             summary = build_tts_summary(lang_result, action_items)
-            tts_result = get_summary_json(summary)
+            
+            # Synthesize MP3 bytes and upload to Azure Blob Storage
+            audio_bytes = await asyncio.to_thread(synthesize_text_to_mp3, summary)
+            audio_url = await asyncio.to_thread(upload_tts_to_blob, audio_bytes, report_id)
+            
+            tts_result = {
+                "audioUrl": audio_url,
+                "blobName": f"{report_id}.mp3",
+                "mimeType": "audio/mpeg",
+                "char_count": len(summary),
+            }
             tts_ms = (time.perf_counter() - t0) * 1000
             tts_span.set_attribute("char_count", len(summary))
             tts_span.set_attribute("duration_ms", tts_ms)
 
-        # Stage 4 — Save to Cosmos DB
+        # Stage 4 — Save Metadata & Blob URL to Cosmos DB
         with tracer.start_as_current_span("stage.cosmos_db_save") as db_span:
             t0 = time.perf_counter()
             try:
-                report_id = await save_report_to_cosmos(
+                await save_report_to_cosmos(
+                    report_id=report_id,
                     filename=filename,
                     stt_result=stt_result,
                     lang_result=lang_result,
@@ -610,7 +641,7 @@ async def process(audio: UploadFile = File(...)) -> Dict[str, Any]:
             db_span.set_attribute("cosmos.report_id", report_id)
             db_span.set_attribute("duration_ms", db_ms)
             stage_db_hist.record(db_ms, {"audio_format": audio_format, "language": stt_result["language"]})
-
+       
         # Emit all custom metrics and the completion event
         emit_pipeline_metrics(
             stt_result,
@@ -760,6 +791,7 @@ def get_summary_audio(text: str = "Here is your generated summary."):
 save report to cosmos db
 """
 async def save_report_to_cosmos(
+    report_id: str,
     filename: str,
     stt_result: Dict[str, Any],
     lang_result: Dict[str, Any],
@@ -767,28 +799,40 @@ async def save_report_to_cosmos(
     tts_result: Dict[str, Any],
     action_items: List[Dict[str, Any]],
 ) -> str:
-    """Saves the processed pipeline result as a document in Azure Cosmos DB."""
-    report_id = str(uuid.uuid4())
-    
-    # Generate a clean title from key topics or fallback to filename
+    """Saves the processed pipeline result (with Blob audio URL) in Azure Cosmos DB."""
     topics = lang_result.get("key_topics", [])
     title = f"Memo: {', '.join(topics[:3])}" if topics else f"Audio Report ({filename})"
 
     document = {
-        "id": report_id,  # Required by Cosmos DB
+        "id": report_id,
         "title": title,
         "filename": filename,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "pipeline_step_1": stt_result,
         "pipeline_step_2": lang_result,
         "tts_summary": summary,
-        "tts": tts_result,
+        "tts": tts_result,  # Stores audioUrl instead of Base64 audio
         "action_items": action_items,
     }
 
     cosmos_container.create_item(body=document)
     return report_id
 
+"""
+save tts to blob
+"""
+
+def upload_tts_to_blob(audio_bytes: bytes, report_id: str) -> str:
+    """Uploads synthesized MP3 bytes to Azure Blob Storage and returns the blob URL."""
+    blob_name = f"{report_id}.mp3"
+    blob_client = blob_container_client.get_blob_client(blob_name)
+    
+    blob_client.upload_blob(
+        audio_bytes,
+        overwrite=True,
+        content_settings=ContentSettings(content_type="audio/mpeg"),
+    )
+    return blob_client.url
 
 """
 reports retrieval endpoints

@@ -529,14 +529,18 @@
       }
 
       // TTS Audio Player
-      const ttsPlayer = document.getElementById('ttsPlayer');
-      if (data.tts?.audioBase64) {
+        const ttsPlayer = document.getElementById('ttsPlayer');
+        if (data.tts?.audioUrl) {
+        ttsPlayer.src = data.tts.audioUrl;
+        ttsPlayer.load();
+        } else if (data.tts?.audioBase64) {
+        // Backward-compatible fallback for older reports
         const mimeType = data.tts.mimeType || 'audio/mpeg';
         ttsPlayer.src = `data:${mimeType};base64,${data.tts.audioBase64}`;
-      } else {
+        } else {
         ttsPlayer.removeAttribute('src');
         ttsPlayer.load();
-      }
+        }
     }
 
     // --- 5. Fetch & Select Previous Reports from Cosmos DB ---
